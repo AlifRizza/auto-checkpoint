@@ -62,6 +62,24 @@ test('levelOf: the highest level reached', async () => {
   expect(levelOf(900_000, DEFAULT_LEVELS)).toBe('force')
 })
 
+test('notes: askFirst off checkpoints without asking; on asks the user first', async () => {
+  const task = noteFor('task', 430_000, DEFAULT_LEVELS) ?? ''
+  expect(task).toContain('If not, do not start: call checkpoint with this task as next_step. Do not ask the user first.')
+  expect(task).not.toContain('If the user agrees')
+  expect(noteFor('decide', 650_000, DEFAULT_LEVELS)).toContain('Safe: call checkpoint without asking the user, then end your turn.')
+  expect(noteFor('must', 860_000, DEFAULT_LEVELS)).toContain('Do not ask the user first.')
+
+  const askTask = noteFor('task', 430_000, DEFAULT_LEVELS, 1_000_000, true) ?? ''
+  expect(askTask).toContain('suggest a checkpoint first.')
+  expect(askTask).toContain('If the user agrees, call checkpoint with this task as next_step.')
+  const askDecide = noteFor('decide', 650_000, DEFAULT_LEVELS, 1_000_000, true) ?? ''
+  expect(askDecide).toContain('Safe: end your turn by asking the user whether to checkpoint now; if they agree, call checkpoint.')
+  expect(askDecide).not.toContain('without asking')
+  const askMust = noteFor('must', 860_000, DEFAULT_LEVELS, 1_000_000, true) ?? ''
+  expect(askMust).toContain('At the very next sub-task boundary, stop and ask the user whether to checkpoint now')
+  expect(askMust).toContain('Without an answer the mod checkpoints at 900k anyway')
+})
+
 test('notes: task note alone, then decide added below it, then must in its place', async () => {
   expect(noteFor('none', 100_000, DEFAULT_LEVELS)).toBeUndefined()
 

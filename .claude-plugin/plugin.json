@@ -1,6 +1,6 @@
 {
   "name": "auto-checkpoint",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Claude decides when to compact: past a token level it checkpoints to PROJECT_LOG.md at a safe sub-task boundary, compacts the same session and carries on",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -39,6 +39,12 @@
       "title": "Idle checkpoint (tokens)",
       "description": "On a one-hour prompt cache (a subscription within its plan), a conversation of this size left idle for 54 minutes is checkpointed and compacted while the cache is still warm, so your return does not rewrite it. 0 turns it off.",
       "default": 150000
+    },
+    "askFirst": {
+      "type": "boolean",
+      "title": "Ask before checkpointing",
+      "description": "On: Claude asks you before each checkpoint it would make. Off: Claude checkpoints without asking. Either way the mod still checkpoints at the forced level, and when idle.",
+      "default": false
     },
     "graphRefresh": {
       "type": "boolean",

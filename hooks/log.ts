@@ -72,9 +72,10 @@ const k = (tokens: number) => `${Math.max(0, Math.round(tokens / 1000))}k`
 
 /**
  * What Claude is told at a level, word for word as the spec fixes it; nothing below taskCheckAt.
+ * isAskFirst: Claude asks the user before each checkpoint it would make; the forced one still comes.
  * The size guide's numbers are for a 1M window and scale with a smaller one, as the levels do.
  */
-export function noteFor(level: Level, tokens: number, levels: Levels, window = 1_000_000): string | undefined {
+export function noteFor(level: Level, tokens: number, levels: Levels, window = 1_000_000, isAskFirst = false): string | undefined {
   if (level === 'none') return undefined
   const room = k(levels.forceAt - tokens)
   const size = (n: number) => k(Math.max(1000, n * Math.min(1, window / 1_000_000)))
@@ -82,16 +83,22 @@ export function noteFor(level: Level, tokens: number, levels: Levels, window = 1
     `Context: ${k(tokens)} tokens used, ${room} before a forced checkpoint.`,
     "If the user's latest message starts a new task, estimate the tokens it needs before any tool call.",
     `Rough guide: one large file read ${size(5000).slice(0, -1)}-${size(20_000)}; a change across several files ${size(100_000).slice(0, -1)}-${size(200_000)}; a long debugging session ${size(200_000)} or more.`,
-    `If it fits in ${room}, start. If not, do not start: give your estimate and the room left, and suggest a checkpoint first.`,
-    'If the user agrees, call checkpoint with this task as next_step.',
+    ...(isAskFirst
+      ? [
+          `If it fits in ${room}, start. If not, do not start: give your estimate and the room left, and suggest a checkpoint first.`,
+          'If the user agrees, call checkpoint with this task as next_step.',
+        ]
+      : [`If it fits in ${room}, start. If not, do not start: call checkpoint with this task as next_step. Do not ask the user first.`]),
   ]
   const decide = [
     'At the end of each sub-task, decide whether the next sub-task can be done well after a compaction, with only PROJECT_LOG.md and the summary.',
-    'Safe: call checkpoint, then end your turn. Not safe (detail that lives only in this context, a change half done across files): keep working and decide again at the next boundary.',
+    `Safe: ${isAskFirst ? 'end your turn by asking the user whether to checkpoint now; if they agree, call checkpoint.' : 'call checkpoint without asking the user, then end your turn.'} Not safe (detail that lives only in this context, a change half done across files): keep working and decide again at the next boundary.`,
     'Never stop in the middle of a sub-task to checkpoint.',
   ]
   const must = [
-    `The mod forces a checkpoint at ${k(levels.forceAt)}. Checkpoint at the very next sub-task boundary, even if a later one would be cleaner.`,
+    isAskFirst
+      ? `The mod forces a checkpoint at ${k(levels.forceAt)}. At the very next sub-task boundary, stop and ask the user whether to checkpoint now, even if a later one would be cleaner; if they agree, call checkpoint. Without an answer the mod checkpoints at ${k(levels.forceAt)} anyway.`
+      : `The mod forces a checkpoint at ${k(levels.forceAt)}. Checkpoint at the very next sub-task boundary, even if a later one would be cleaner. Do not ask the user first.`,
     'Put any detail that lives only in this context into decisions or open.',
   ]
   const lines = level === 'task' ? task : level === 'decide' ? [...task, ...decide] : [...task, ...must]

@@ -63,7 +63,7 @@ The mod reads the session's context size after every prompt and every tool batch
 
 | Level | Default | What happens |
 | --- | --- | --- |
-| **New-task check** (`taskCheckAt`) | 400k | Each prompt carries a hidden note with the tokens used and the room left. If your message starts a new task, Claude estimates its size before it begins. If the task does not fit, Claude suggests a checkpoint first. |
+| **New-task check** (`taskCheckAt`) | 400k | Each prompt carries a hidden note with the tokens used and the room left. If your message starts a new task, Claude estimates its size before it begins. If the task does not fit, Claude checkpoints first, with the task as the next step (or, with **Ask before checkpointing** on, suggests a checkpoint and waits for you). |
 | **Decision window** (`decideAt`) | 600k | Claude is told to check at the end of each sub-task whether the next one can be done well from the log alone. If yes, it calls `checkpoint` and ends its turn. If no, it keeps working and checks again at the next boundary. |
 | **Must checkpoint** (`mustAt`) | 850k | Claude is told to checkpoint at the very next sub-task boundary. |
 | **Forced checkpoint** (`forceAt`) | 900k | A turn that ends here with no checkpoint gets one from the mod. |
@@ -201,6 +201,7 @@ Everything is in `/config`, under **auto-checkpoint**:
 | **Must checkpoint (tokens)** | 850000 | From here, Claude checkpoints at the very next boundary. |
 | **Forced checkpoint (tokens)** | 900000 | A turn that ends here with no checkpoint gets one from the mod. |
 | **Idle checkpoint (tokens)** | 150000 | On a one-hour prompt cache, a conversation this large left idle for 54 minutes is checkpointed and compacted while the cache is still warm. `0` turns it off. See [Idle checkpoint](#idle-checkpoint-compact-before-the-prompt-cache-lapses). |
+| **Ask before checkpointing** | off | **Off**: Claude checkpoints without asking. **On**: Claude asks you before each checkpoint it would make, at every level. The forced checkpoint and the idle checkpoint still come either way. |
 | **Refresh graphify graph** | on | Before compacting, refresh the project's graphify graph (`graphify update`), where `graphify-out/graph.json` exists. Projects without one are left alone. |
 
 - The four levels must each be **20000 or more** and **rise in that order**. If one does not, all four fall back to the defaults and a toast says so.
@@ -247,7 +248,7 @@ hooks/hooks.json                  names the hooks module
 hooks/register.ts                 wiring: hooks on prompts, tool batches, turn ends, the checkpoint tool
 hooks/log.ts                      pure logic: levels, notes, the log format, prompts, the tool's schema
 types/index.d.ts                  what the mod keeps in session state across a reload, and the gauge other mods read
-tests/                            78 tests for the Claude Code test kit
+tests/                            79 tests for the Claude Code test kit
 ```
 
 ## Reading the levels from another mod

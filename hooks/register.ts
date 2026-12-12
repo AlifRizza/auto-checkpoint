@@ -40,6 +40,8 @@ const GAUGE = { plugin: 'auto-checkpoint', key: 'gauge' } as const
 // Module state: reset when the module reloads. What a reload must not forget is mirrored to $.state (OWED).
 let levels: Levels
 let isGraphRefresh = true
+// askFirst in /config: Claude asks the user before checkpointing instead of going ahead.
+let isAskFirst = false
 // Set when the four level settings were unusable and fell back to the defaults: told once at session.start.
 let isLevelsFallback = false
 // A checkpoint is saved and the compaction is owed at the next clean turn end.
@@ -289,6 +291,7 @@ export const register: Register = (on, options) => {
   const keys = ['taskCheckAt', 'decideAt', 'mustAt', 'forceAt'] as const
   isLevelsFallback = keys.some(key => options[key] !== undefined && Number(options[key]) !== levels[key])
   isGraphRefresh = options.graphRefresh !== false
+  isAskFirst = options.askFirst === true
   idleAt = parseIdleAt(options)
   idleTimer?.cancel()
   idleTimer = undefined
@@ -377,7 +380,7 @@ export const register: Register = (on, options) => {
     if (!isFloorDue) {
       const { tokens, fitted, window } = await usageOf($)
       const level = levelOf(tokens, fitted)
-      const note = noteFor(level, tokens, fitted, window)
+      const note = noteFor(level, tokens, fitted, window, isAskFirst)
       if (note !== undefined) {
         if (RANK[level] > RANK[noted]) noted = level
         extra.push(note)
@@ -439,7 +442,7 @@ export const register: Register = (on, options) => {
     if (RANK[level] <= RANK[noted] || RANK[level] < RANK.decide) return result
     noted = level
 
-    return { ...result, additionalContext: [...(result.additionalContext ?? []), noteFor(level, tokens, fitted, window) ?? ''] }
+    return { ...result, additionalContext: [...(result.additionalContext ?? []), noteFor(level, tokens, fitted, window, isAskFirst) ?? ''] }
   })
 
   // Notes background work still running (shells, agents, monitors) for the coming turn end. The types do not fix
