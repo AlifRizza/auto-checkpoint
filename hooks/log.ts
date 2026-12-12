@@ -265,6 +265,34 @@ Reply with one JSON object only, no other text:
 goal: what the user is trying to achieve. status: what is done and verified. next_step: the one concrete action to take next.
 decisions, results, open: since the last checkpoint; put any detail that lives only in this conversation into decisions or open.`
 
+/** The idle checkpoint's prompt: the forced one's reply format, for a conversation compacted while nobody types. */
+export const IDLE_PROMPT = FORCE_PROMPT.replace(
+  'The context is nearly full and the conversation will be compacted now.',
+  'The user is away and the prompt cache is about to lapse, so the conversation will be compacted now, while the cache is warm.',
+)
+
+/** Tokens from which a conversation left idle is checkpointed and compacted before its cache lapses; 0 is off. */
+export const DEFAULT_IDLE_AT = 150_000
+
+export function parseIdleAt(options: Record<string, unknown>): number {
+  const n = Number(options.idleAt ?? DEFAULT_IDLE_AT)
+  if (n === 0) return 0
+
+  return Number.isFinite(n) && n >= MIN_LEVEL ? n : DEFAULT_IDLE_AT
+}
+
+/**
+ * How long after a main turn ends to compact an idle conversation: 90% of a one-hour main cache, which a
+ * subscription within its plan gets (it reports five_hour or seven_day windows, none at 100%). Undefined otherwise:
+ * usage credits, an API key or a cloud provider cache five minutes, too short to be worth a compaction.
+ */
+export function idleDelayOf(rateLimits: readonly { kind: string; percentUsed: number }[]): number | undefined {
+  const plan = rateLimits.filter(r => r.kind === 'five_hour' || r.kind === 'seven_day')
+  if (plan.length === 0 || plan.some(r => r.percentUsed >= 100)) return undefined
+
+  return 54 * 60_000
+}
+
 /** A forced checkpoint's reply as a Checkpoint: the first {...} in it, fenced or not; undefined when unusable. */
 export function parseForced(text: string): Checkpoint | undefined {
   const start = text.indexOf('{')

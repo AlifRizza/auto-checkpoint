@@ -139,6 +139,21 @@ flowchart TD
 - **Subagents** cannot checkpoint, and their turns trigger nothing.
 - **No permission prompt.** The `checkpoint` tool is answered before the permission check, so an unattended session never stops at a dialog. All the tool does is write `PROJECT_LOG.md` and schedule a compaction.
 
+### Idle checkpoint: compact before the prompt cache lapses
+
+Built-in Auto-compact also compacts a large conversation that sits idle just before its one-hour prompt cache lapses. With Auto-compact off, that is lost, so the mod does it itself:
+
+- After an answered main turn, if the prompt cache lives one hour and the context is at least **Idle checkpoint** (150k), a timer is armed for 54 minutes (90% of the hour). A one-hour cache means a subscription within its plan: Claude Code reports `five_hour` or `seven_day` windows, none at 100%.
+- Any prompt cancels it: yours, a background notification, another mod's.
+- When it fires, the mod writes a checkpoint through a fork and compacts. Both read the cache while it is still warm. It does **not** resume; it waits for you, and your next message gets the project log as usual. A toast says `idle 54 min; checkpointed and compacted 400k → 40k before the prompt cache lapsed.`
+- Why: a message sent after the cache lapsed rewrites the whole context at the cache-write price. At 400k that is about ten times what reading it twice while warm costs. If you never come back, the fork and the compaction are spent for nothing.
+- If the fork returns no usable checkpoint, nothing is compacted.
+- On a five-minute cache (usage credits, an API key, a cloud provider) it never arms. `0` turns it off.
+
+### Where an organization's mod skips hooks
+
+On accounts whose organization requires a managed mod (such as `cc-plugin-sec-default`), `prompt.context` and the `classic.*` hooks of personal mods may be skipped. The mod notices: when the first turn after a start or a compaction had no `prompt.context`, it remembers that for the account. From then on, the project log goes with your next prompt, once per conversation, and with the resume prompt's text. Elsewhere nothing changes.
+
 ---
 
 ## `PROJECT_LOG.md`
@@ -185,6 +200,7 @@ Everything is in `/config`, under **auto-checkpoint**:
 | **Decision window (tokens)** | 600000 | From here, Claude looks for a safe boundary to checkpoint. |
 | **Must checkpoint (tokens)** | 850000 | From here, Claude checkpoints at the very next boundary. |
 | **Forced checkpoint (tokens)** | 900000 | A turn that ends here with no checkpoint gets one from the mod. |
+| **Idle checkpoint (tokens)** | 150000 | On a one-hour prompt cache, a conversation this large left idle for 54 minutes is checkpointed and compacted while the cache is still warm. `0` turns it off. See [Idle checkpoint](#idle-checkpoint-compact-before-the-prompt-cache-lapses). |
 | **Refresh graphify graph** | on | Before compacting, refresh the project's graphify graph (`graphify update`), where `graphify-out/graph.json` exists. Projects without one are left alone. |
 
 - The four levels must each be **20000 or more** and **rise in that order**. If one does not, all four fall back to the defaults and a toast says so.
@@ -214,7 +230,8 @@ Everything is in `/config`, under **auto-checkpoint**:
 ## Limits
 
 - **Code Mode.** The mod hooks no tool but its own `checkpoint`, so Code Mode keeps its behaviour on every other tool. A Code Mode script counts as one tool batch, so the mod cannot see a call made after `checkpoint` inside the same script. The tool's description tells Claude to make `checkpoint` the last call. This path has not been tested live yet.
-- **Organization-managed installs** skip `classic.*` hooks. There the mid-turn notes, the stale-checkpoint check and the wait for background work do not run.
+- **Organization-managed installs** skip `classic.*` hooks. There the mid-turn notes, the stale-checkpoint check and the wait for background work do not run. The project log still reaches Claude (see [Where an organization's mod skips hooks](#where-an-organizations-mod-skips-hooks)).
+- **Idle checkpoint and the cache.** That the mod's own compaction reads the warm main cache, as Claude Code's idle compaction does, is assumed and not yet confirmed live.
 - **Prompt too long.** With built-in Auto-compact off, a request that overflows the window before the mod checkpoints fails as too long. The mod then forces a checkpoint at the end of that turn. If you see this often, lower **Forced checkpoint** and **Must checkpoint** a little.
 - **Two sessions, same instant.** The API has no file lock. A write from another session that lands after this session's read-back can still drop one entry.
 - **Windows** is not supported. The mod expects POSIX paths.
@@ -229,9 +246,19 @@ Everything is in `/config`, under **auto-checkpoint**:
 hooks/hooks.json                  names the hooks module
 hooks/register.ts                 wiring: hooks on prompts, tool batches, turn ends, the checkpoint tool
 hooks/log.ts                      pure logic: levels, notes, the log format, prompts, the tool's schema
-types/index.d.ts                  what the mod keeps in session state across a reload
-tests/                            62 tests for the Claude Code test kit
+types/index.d.ts                  what the mod keeps in session state across a reload, and the gauge other mods read
+tests/                            78 tests for the Claude Code test kit
 ```
+
+## Reading the levels from another mod
+
+The mod publishes its levels in `$.state` under `auto-checkpoint` / `gauge`, so a dashboard can draw them: `{ isEnabled, taskCheckAt, decideAt, mustAt, forceAt, isDue }`. The levels are in tokens, as this session uses them (fitted to its window, lifted over the post-compaction floor). `isDue` is true while a saved checkpoint waits for its compaction at the turn end. It is written at session start and whenever the owed state changes. Any mod can read it:
+
+```ts
+const { value: gauge } = await $.state.get({ plugin: 'auto-checkpoint', key: 'gauge' })
+```
+
+A read made while a `ui.render` hook draws redraws that pane when the gauge changes. The type is `Gauge` in `types/index.d.ts`.
 
 ## Development
 

@@ -20,6 +20,8 @@ type Setup = {
   compact?: 'ok' | 'skip' | 'busy'
   // A graphify project: graph.json exists, and what the doc count prints.
   graph?: { docs: string }
+  // A subscription within its plan reports plan windows: the main cache lives one hour.
+  isSubscription?: boolean
 }
 
 /** Answers everything the mod calls, beneath it, and records the calls that matter in order. */
@@ -35,7 +37,11 @@ function fakeEngine(on: On, setup: Setup = {}) {
   const state = { tokens: setup.tokens ?? 100_000 }
 
   on('session.usage', () => ({
-    value: { startedAt: 0, context: { tokens: state.tokens, window: setup.window ?? 1_000_000, percent: 10 }, rateLimits: [] },
+    value: {
+      startedAt: 0,
+      context: { tokens: state.tokens, window: setup.window ?? 1_000_000, percent: 10 },
+      rateLimits: setup.isSubscription === true ? [{ kind: 'five_hour', percentUsed: 20 }] : [],
+    },
   }))
   on('session.root', () => ({ value: '/proj' }))
   on('ui.toast', (_$, e) => {
@@ -650,4 +656,186 @@ test('off: the checkpoint tool is not offered, so Claude never calls it', { opti
   await $.session.start(START)
   expect(registered).toEqual([])
   expect(calls).toEqual(['autoCompact true'])
+})
+
+const SEKARANG_LOG = '# PROJECT_LOG\n<!-- auto-checkpoint -->\n\n## Sekarang\n**Goal:** g\n**Status:** s\n**Next step:** n\n\n## Log\n'
+const BLOCK = '## Project log\n**Goal:** g\n**Status:** s\n**Next step:** n\nFull history is under Log in PROJECT_LOG.md. Open it only when you need past decisions.'
+
+test('blocked account (an org mod skips prompt.context): the project log rides the first prompt instead, once', async ($, on) => {
+  mock.store(on, { contextBlocked: true })
+  mock.clock(on)
+  const { files, prompts } = fakeEngine(on)
+  files.set(LOG, SEKARANG_LOG)
+  await $.session.start(START)
+  await userPrompt($, 'go on')
+  expect(prompts.at(-1)?.context).toContain(BLOCK)
+  await userPrompt($, 'and then')
+  expect(prompts.at(-1)?.context).not.toContain(BLOCK)
+})
+
+test('blocked account: after a compaction the resume prompt carries the project log', async ($, on) => {
+  mock.store(on, { contextBlocked: true })
+  const clock = mock.clock(on)
+  const { files, prompts } = fakeEngine(on, { tokens: 650_000 })
+  files.set(LOG, SEKARANG_LOG)
+  await $.session.start(START)
+  await userPrompt($, 'first')
+  await checkpoint($)
+  await batchEnd($)
+  await endTurn($)
+  await clock.settle()
+  expect(prompts.at(-1)?.text).toContain(resumePrompt(0))
+  expect(prompts.at(-1)?.text).toContain('## Project log\n**Goal:** Ship the CSV export')
+})
+
+test('normal account: prompts carry no project log block; prompt.context still does it', async ($, on) => {
+  mock.store(on)
+  mock.clock(on)
+  const { files, prompts } = fakeEngine(on)
+  files.set(LOG, SEKARANG_LOG)
+  await $.session.start(START)
+  expect((await $.prompt.context({ blocks: [] })).blocks.some(b => b.name === 'projectLog')).toBe(true)
+  await userPrompt($, 'go on')
+  expect(prompts.at(-1)?.context).toEqual([])
+})
+
+test('learns the block: a first turn with no prompt.context marks the account blocked; prompt.context firing clears it', async ($, on) => {
+  mock.store(on)
+  const clock = mock.clock(on)
+  const { files, prompts } = fakeEngine(on)
+  files.set(LOG, SEKARANG_LOG)
+  await $.session.start(START)
+  await userPrompt($, 'first')
+  await endTurn($)
+  await clock.advance(2_000)
+  await $.session.start(START)
+  await userPrompt($, 'new session')
+  expect(prompts.at(-1)?.context).toContain(BLOCK)
+
+  await $.prompt.context({ blocks: [] })
+  await $.session.start(START)
+  await userPrompt($, 'unblocked again')
+  expect(prompts.at(-1)?.context).toEqual([])
+})
+
+// Reads the gauge another plugin (flightdeck) draws from.
+const GAUGE_PEEK = {
+  name: 'gauge-peek',
+  register(on) {
+    on('command.run', { command: 'peek-gauge' }, async $ => ({
+      text: JSON.stringify((await $.state.get({ plugin: 'auto-checkpoint', key: 'gauge' })).value ?? null),
+    }))
+  },
+} satisfies Plugin
+const peekGauge = async ($: TestEngine) =>
+  JSON.parse(
+    (await $.command.run({ command: 'peek-gauge', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } }))
+      .text ?? 'null',
+  )
+const LEVELS = { taskCheckAt: 400_000, decideAt: 600_000, mustAt: 850_000, forceAt: 900_000 }
+
+test('the gauge publishes the session’s levels at start and marks an owed compaction', { plugins: [GAUGE_PEEK] }, async ($, on) => {
+  const clock = mock.clock(on)
+  fakeEngine(on, { tokens: 650_000 })
+  await $.session.start(START)
+  expect(await peekGauge($)).toEqual({ isEnabled: true, ...LEVELS, isDue: false })
+  await checkpoint($)
+  await batchEnd($)
+  await endTurn($, DEV_SERVER)
+  await clock.settle()
+  expect(await peekGauge($)).toEqual({ isEnabled: true, ...LEVELS, isDue: true })
+})
+
+const LOW = { taskCheckAt: 20_000, decideAt: 30_000, mustAt: 40_000, forceAt: 50_000 }
+
+test('after a compaction the gauge shows the levels lifted over the floor', { plugins: [GAUGE_PEEK], options: LOW }, async ($, on) => {
+  const clock = mock.clock(on)
+  const { state } = fakeEngine(on, { tokens: 45_000 })
+  await $.session.start(START)
+  expect(await peekGauge($)).toEqual({ isEnabled: true, ...LOW, isDue: false })
+  await checkpoint($)
+  await batchEnd($)
+  await endTurn($)
+  await clock.settle()
+  // The compaction left 57k (the fake drops to 40k; the resume turn grows it): the next turn end measures that floor.
+  state.tokens = 57_000
+  await endTurn($)
+  await clock.settle()
+  expect(await peekGauge($)).toEqual({ isEnabled: true, taskCheckAt: 77_000, decideAt: 87_000, mustAt: 97_000, forceAt: 107_000, isDue: false })
+})
+
+test('off in /config: the gauge says so, and flightdeck draws nothing', { plugins: [GAUGE_PEEK], options: { enabled: false } }, async ($, on) => {
+  fakeEngine(on)
+  await $.session.start(START)
+  expect((await peekGauge($)).isEnabled).toBe(false)
+})
+
+test('a floor the levels cannot move over (forceAt already at 90%): the toast says they stay, not that they moved', async ($, on) => {
+  const clock = mock.clock(on)
+  const { state, toasts } = fakeEngine(on, { tokens: 650_000 })
+  await checkpoint($)
+  await batchEnd($)
+  await endTurn($)
+  await clock.settle()
+  state.tokens = 450_000
+  await endTurn($)
+  await clock.settle()
+  expect(toasts.some(t => t.includes('move up'))).toBe(false)
+  expect(toasts).toContain('auto-checkpoint: after compacting, the context is still 450k; levels stay at 400k–900k, already at the 90% cap, so the next checkpoint comes sooner.')
+})
+
+
+// ---------------------------------------------------------------- idle checkpoint before the cache lapses
+
+const IDLE_MS = 54 * 60_000
+
+test('idle past 90% of a one-hour cache: the mod checkpoints and compacts while the cache is warm, and waits for you', async ($, on) => {
+  const clock = mock.clock(on)
+  const { calls, toasts } = fakeEngine(on, { tokens: 400_000, isSubscription: true })
+  await endTurn($)
+  await clock.advance(IDLE_MS)
+  expect(calls).toEqual(['fork', `write ${LOG}`, 'compact'])
+  expect(toasts.some(t => t.includes('idle 54 min') && t.includes('400k → 40k'))).toBe(true)
+})
+
+test('you type before the cache lapses: no idle checkpoint', async ($, on) => {
+  const clock = mock.clock(on)
+  const { calls } = fakeEngine(on, { tokens: 400_000, isSubscription: true })
+  await endTurn($)
+  await clock.advance(30 * 60_000)
+  await userPrompt($, 'go on')
+  await clock.advance(30 * 60_000)
+  expect(calls).toEqual(['user prompt'])
+})
+
+test('idle checkpoint: below idleAt, or a five-minute cache (no plan windows), nothing happens', async ($, on) => {
+  const clock = mock.clock(on)
+  const small = fakeEngine(on, { tokens: 100_000, isSubscription: true })
+  await endTurn($)
+  await clock.advance(IDLE_MS)
+  expect(small.calls).toEqual([])
+})
+
+test('idle checkpoint on an API key: no plan windows, so the cache lives five minutes and nothing is armed', async ($, on) => {
+  const clock = mock.clock(on)
+  const { calls } = fakeEngine(on, { tokens: 400_000 })
+  await endTurn($)
+  await clock.advance(IDLE_MS)
+  expect(calls).toEqual([])
+})
+
+test('idleAt 0 turns the idle checkpoint off', { options: { idleAt: 0 } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const { calls } = fakeEngine(on, { tokens: 400_000, isSubscription: true })
+  await endTurn($)
+  await clock.advance(IDLE_MS)
+  expect(calls).toEqual([])
+})
+
+test('idle fork with no usable checkpoint: nothing is compacted, so nothing is lost', async ($, on) => {
+  const clock = mock.clock(on)
+  const { calls } = fakeEngine(on, { tokens: 400_000, isSubscription: true, fork: { isAnswered: false, reason: 'nothing-to-fork' } })
+  await endTurn($)
+  await clock.advance(IDLE_MS)
+  expect(calls).toEqual(['fork'])
 })

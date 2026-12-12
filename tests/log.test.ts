@@ -5,6 +5,8 @@ import {
   fitLevels,
   levelOf,
   liftLevels,
+  idleDelayOf,
+  parseIdleAt,
   noteFor,
   parseCheckpoint,
   parseDocCount,
@@ -204,4 +206,21 @@ test('liftLevels: levels below what a compaction leaves move up by it, spacing k
   expect(liftLevels(DEFAULT_LEVELS, 0, 1_000_000)).toEqual(DEFAULT_LEVELS)
   const small = fitLevels(DEFAULT_LEVELS, 200_000)
   expect(liftLevels(small, 80_000, 200_000)).toEqual(small)
+})
+
+test('idleDelayOf: 90% of a one-hour cache where plan windows say subscription; none on usage credits or an API key', async () => {
+  expect(idleDelayOf([{ kind: 'five_hour', percentUsed: 20 }])).toBe(54 * 60_000)
+  expect(idleDelayOf([{ kind: 'seven_day', percentUsed: 99.9 }])).toBe(54 * 60_000)
+  // a window at 100%: requests draw on usage credits, whose cache lives five minutes
+  expect(idleDelayOf([{ kind: 'five_hour', percentUsed: 100 }])).toBeUndefined()
+  expect(idleDelayOf([{ kind: 'spend_limit', percentUsed: 10 }])).toBeUndefined()
+  expect(idleDelayOf([])).toBeUndefined()
+})
+
+test('parseIdleAt: 150k by default; 0 is off; unusable falls back to the default', async () => {
+  expect(parseIdleAt({})).toBe(150_000)
+  expect(parseIdleAt({ idleAt: 0 })).toBe(0)
+  expect(parseIdleAt({ idleAt: 250_000 })).toBe(250_000)
+  expect(parseIdleAt({ idleAt: 5 })).toBe(150_000)
+  expect(parseIdleAt({ idleAt: 'x' })).toBe(150_000)
 })

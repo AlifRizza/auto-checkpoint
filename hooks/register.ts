@@ -1,6 +1,6 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { Owed } from '../types'
+import type { Gauge, Owed } from '../types'
 
 import {
   ASK_PROMPT,
@@ -8,6 +8,9 @@ import {
   COMPACT_INSTRUCTIONS,
   DOC_COUNT_SCRIPT,
   FORCE_PROMPT,
+  IDLE_PROMPT,
+  idleDelayOf,
+  parseIdleAt,
   fitLevels,
   type Checkpoint,
   type Level,
@@ -32,6 +35,7 @@ import {
 
 const TOOL = 'mcp__auto-checkpoint__checkpoint'
 const OWED = { plugin: 'auto-checkpoint', key: 'owed' } as const
+const GAUGE = { plugin: 'auto-checkpoint', key: 'gauge' } as const
 
 // Module state: reset when the module reloads. What a reload must not forget is mirrored to $.state (OWED).
 let levels: Levels
@@ -59,9 +63,21 @@ let noted: Level = 'none'
 let floor = 0
 // A compaction just ran: the next main-loop turn end measures the floor, and checks nothing else.
 let isFloorDue = false
+// An organization's mod (sec-default) can skip prompt.context; then the project log rides the next prompt instead.
+// Learned per account and kept in $.store: true when a turn that should have had prompt.context had none.
+let isContextBlocked = false
+// prompt.context ran since the session started or the last compaction.
+let isContextSeen = false
+// The next main-loop turn end checks whether prompt.context ran (after a session start or a compaction).
+let isContextExpected = false
+// The project log has not reached Claude since the session started or the last compaction.
+let isBlockOwed = false
 // Background tasks in flight at this turn's Stop; cleared at every turn end, so an old count never holds one.
 let background = 0
 let isWaitingToasted = false
+// Tokens from which an idle conversation is compacted before its cache lapses (0: off), and the timer armed for it.
+let idleAt = 0
+let idleTimer: Timer | undefined
 
 /** Tokens used now, the levels fitted to this session's window and lifted over the floor, and the window. */
 async function usageOf($: EngineInterface): Promise<{ tokens: number; fitted: Levels; window: number }> {
@@ -87,10 +103,33 @@ async function syncAutoCompact($: EngineInterface, isOn: boolean): Promise<void>
   )
 }
 
+/** The project log's context block, or undefined when the project has no log the mod wrote. */
+async function blockOf($: EngineInterface): Promise<string | undefined> {
+  const path = logPath(await $.session.root())
+  const sekarang = (await $.fs.exists(path)) ? sekarangOf(await $.fs.read(path)) : undefined
+
+  return sekarang === undefined ? undefined : projectLogBlock(sekarang)
+}
+
+/** A fresh conversation (a session start or a compaction): the project log is owed again. */
+function expectContext(): void {
+  isContextSeen = false
+  isContextExpected = true
+  isBlockOwed = true
+}
+
 /** Mirrors the owed-compaction marks to $.state, which a hot reload keeps; the module's variables start over. */
 async function keepOwed($: EngineInterface): Promise<void> {
   const owed: Owed = { isDue, isResumeWanted, isVetoed, floor, isFloorDue }
   await $.state.set(OWED, owed).catch(() => undefined)
+  await keepGauge($, true)
+}
+
+/** Publishes the levels as this session uses them, for flightdeck's context bar; never throws. */
+async function keepGauge($: EngineInterface, isEnabled: boolean): Promise<void> {
+  const fitted = isEnabled ? await usageOf($).then(u => u.fitted).catch(() => levels) : levels
+  const gauge: Gauge = { isEnabled, ...fitted, isDue: isEnabled && isDue }
+  await $.state.set(GAUGE, gauge).catch(() => undefined)
 }
 
 async function isPast($: EngineInterface, level: keyof Levels): Promise<boolean> {
@@ -176,7 +215,12 @@ async function compactNow($: EngineInterface): Promise<void> {
     floor = 0
     isFloorDue = true
     await keepOwed($)
-    if (isResumeWanted) await $.prompt.submit({ text: resumePrompt(docs) })
+    expectContext()
+    // Where prompt.context is skipped, the resume prompt carries the project log in its text: the mod's own
+    // prompt.submit hook does not hear its own $.prompt.submit, so it cannot attach it there.
+    const block = isContextBlocked ? await blockOf($).catch(() => undefined) : undefined
+    if (block !== undefined) isBlockOwed = false
+    if (isResumeWanted) await $.prompt.submit({ text: block === undefined ? resumePrompt(docs) : `${resumePrompt(docs)}\n\n${block}` })
   } catch (error) {
     // A turn started first (you typed): the compaction stays owed and runs at that turn's end.
     $.ui.toast(`auto-checkpoint: compaction postponed (${String(error)}).`)
@@ -199,6 +243,45 @@ async function forceCheckpoint($: EngineInterface): Promise<void> {
   await compactNow($)
 }
 
+/**
+ * Nobody typed since the last turn end, and the one-hour cache is about to lapse: checkpoint through a fork and
+ * compact now, while both read the warm cache, then wait for the user. A cold return would rewrite all of it.
+ */
+async function idleCheckpoint($: EngineInterface): Promise<void> {
+  idleTimer = undefined
+  if (isCompacting || isDue) return
+  const before = (await usageOf($).catch(() => undefined))?.tokens ?? 0
+  if (before < idleAt) return
+  isCompacting = true
+  const reply = await $.model.fork({ prompt: IDLE_PROMPT }).catch(() => undefined)
+  const cp = reply?.isAnswered === true ? parseForced(reply.text) : undefined
+  const path = cp === undefined ? undefined : await save($, cp).catch(() => undefined)
+  // No checkpoint, no compaction: the summary alone would lose what only this conversation holds.
+  if (path === undefined) {
+    isCompacting = false
+    return
+  }
+  isDue = true
+  isResumeWanted = false
+  await keepOwed($)
+  await compactNow($)
+  const after = (await usageOf($).catch(() => undefined))?.tokens
+  if (!isDue && after !== undefined) {
+    $.ui.toast(`auto-checkpoint: idle 54 min; checkpointed and compacted ${Math.round(before / 1000)}k → ${Math.round(after / 1000)}k before the prompt cache lapsed.`)
+  }
+}
+
+/** A main turn ended: arm the idle checkpoint where the cache lives one hour and the context is worth it. */
+async function armIdle($: EngineInterface): Promise<void> {
+  idleTimer?.cancel()
+  idleTimer = undefined
+  if (idleAt === 0) return
+  const usage = await $.session.usage().catch(() => undefined)
+  const delay = usage === undefined ? undefined : idleDelayOf(usage.rateLimits)
+  if (delay === undefined || (usage?.context.tokens ?? 0) < idleAt) return
+  idleTimer = $.clock.after(delay, () => void idleCheckpoint($))
+}
+
 export const register: Register = (on, options) => {
   // Off in /config: session.start turns built-in Auto-compact back on, and no other hook is registered.
   const isEnabled = options.enabled !== false
@@ -206,6 +289,9 @@ export const register: Register = (on, options) => {
   const keys = ['taskCheckAt', 'decideAt', 'mustAt', 'forceAt'] as const
   isLevelsFallback = keys.some(key => options[key] !== undefined && Number(options[key]) !== levels[key])
   isGraphRefresh = options.graphRefresh !== false
+  idleAt = parseIdleAt(options)
+  idleTimer?.cancel()
+  idleTimer = undefined
   isDue = false
   isFreshThisTurn = false
   isCheckpointBatch = false
@@ -223,13 +309,19 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // On: built-in Auto-compact off, or it compacts mid-task before Claude decides. Off: back on.
     await syncAutoCompact($, !isEnabled)
-    if (!isEnabled) return next(e)
+    if (!isEnabled) {
+      await keepGauge($, false)
+      return next(e)
+    }
     // The tool first: a refused command name must not cost Claude its checkpoint tool.
     await $.tool.register(CHECKPOINT_TOOL)
     await $.command.register({ name: 'save-checkpoint', description: 'Ask Claude to checkpoint at its next safe boundary' })
     // A reload runs this again: take back an owed compaction the module's variables forgot.
     const { value: owed } = await $.state.get(OWED).catch(() => ({ value: undefined }))
     if (owed !== undefined) ({ isDue, isResumeWanted, isVetoed, floor = 0, isFloorDue = false } = owed)
+    await keepGauge($, true)
+    isContextBlocked = (await $.store.get('contextBlocked').catch(() => undefined)) === true
+    expectContext()
     if (isLevelsFallback) {
       $.ui.toast('auto-checkpoint: the four levels must each be 20000 or more and rise in order; levels fell back to the defaults.')
     }
@@ -248,15 +340,23 @@ export const register: Register = (on, options) => {
   // Sent once per conversation and again after every compaction, so it costs no cache.
   on('prompt.context', async ($, e, next) => {
     const result = await next(e)
-    const path = logPath(await $.session.root())
-    const sekarang = (await $.fs.exists(path)) ? sekarangOf(await $.fs.read(path)) : undefined
-    if (sekarang === undefined) return result
+    isContextSeen = true
+    isBlockOwed = false
+    if (isContextBlocked) {
+      isContextBlocked = false
+      await $.store.set('contextBlocked', false).catch(() => undefined)
+    }
+    const block = await blockOf($)
+    if (block === undefined) return result
 
-    return { ...result, blocks: [...result.blocks, { name: 'projectLog', text: projectLogBlock(sekarang) }] }
+    return { ...result, blocks: [...result.blocks, { name: 'projectLog', text: block }] }
   })
 
   // The level note rides as hidden context on the prompt, never in the system prompt.
   on('prompt.submit', async ($, e, next) => {
+    // Any prompt (yours, a notification, another mod's) is a new request that keeps the cache warm.
+    idleTimer?.cancel()
+    idleTimer = undefined
     if (e.command !== undefined) return next(e)
     // A background task's notification is not you: it must not stop the resume.
     const isUser = e.origin.kind !== 'plugin' && e.origin.kind !== 'task-notification'
@@ -267,14 +367,25 @@ export const register: Register = (on, options) => {
     }
     if (isUser && e.turnId !== undefined) isTypedThisTurn = true
 
-    if (isFloorDue) return next(e)
-    const { tokens, fitted, window } = await usageOf($)
-    const level = levelOf(tokens, fitted)
-    const note = noteFor(level, tokens, fitted, window)
-    if (note === undefined) return next(e)
-    if (RANK[level] > RANK[noted]) noted = level
+    const extra: string[] = []
+    // Only where prompt.context is skipped: the project log rides this prompt, once per conversation.
+    if (isContextBlocked && isBlockOwed) {
+      isBlockOwed = false
+      const block = await blockOf($).catch(() => undefined)
+      if (block !== undefined) extra.push(block)
+    }
+    if (!isFloorDue) {
+      const { tokens, fitted, window } = await usageOf($)
+      const level = levelOf(tokens, fitted)
+      const note = noteFor(level, tokens, fitted, window)
+      if (note !== undefined) {
+        if (RANK[level] > RANK[noted]) noted = level
+        extra.push(note)
+      }
+    }
+    if (extra.length === 0) return next(e)
 
-    return next({ ...e, context: [...(e.context ?? []), note] })
+    return next({ ...e, context: [...(e.context ?? []), ...extra] })
   })
 
   // Answered at tool.call, ahead of the permission check, so no dialog stalls an unattended checkpoint.
@@ -344,9 +455,20 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId !== undefined) return result
+    // The first turn of a conversation: prompt.context should have run. A moment later, so its order does not matter.
+    if (isContextExpected) {
+      isContextExpected = false
+      $.clock.after(1_000, () => {
+        const isBlocked = !isContextSeen
+        if (isBlocked === isContextBlocked) return
+        isContextBlocked = isBlocked
+        void $.store.set('contextBlocked', isBlocked).catch(() => undefined)
+      })
+    }
     const held = background
     background = 0
     isTypedThisTurn = false
+    if (e.reason === 'answer' && !e.isAborted) await armIdle($)
     // An interrupted turn: the checkpoint's batch is over, so the next turn's first batch must not drop it.
     if (e.isAborted) {
       isFreshThisTurn = false
@@ -367,7 +489,13 @@ export const register: Register = (on, options) => {
       await keepOwed($)
       if (fitted.taskCheckAt <= floor) {
         const lifted = liftLevels(fitted, floor, window)
-        $.ui.toast(`auto-checkpoint: after compacting, the context is still ${Math.round(floor / 1000)}k; levels move up to ${Math.round(lifted.taskCheckAt / 1000)}k–${Math.round(lifted.forceAt / 1000)}k.`)
+        const range = `${Math.round(lifted.taskCheckAt / 1000)}k–${Math.round(lifted.forceAt / 1000)}k`
+        // liftLevels never moves forceAt past 90% of the window: then the levels stay where they were.
+        const isLifted = lifted.taskCheckAt > fitted.taskCheckAt
+        $.ui.toast(
+          `auto-checkpoint: after compacting, the context is still ${Math.round(floor / 1000)}k; ` +
+            (isLifted ? `levels move up to ${range}.` : `levels stay at ${range}, already at the 90% cap, so the next checkpoint comes sooner.`),
+        )
       }
       return result
     }
